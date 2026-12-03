@@ -3326,7 +3326,7 @@ fn create_values(
             // todo: this is a hack to handle null values in a more robust way, but maybe we should only allows this if the column is nullable?
             // Emit a null if the value is:
             // - `NULL` (actually null)
-            // - "null" (string)
+            // - "null" (string, in any case, but only if *not* string typed)
             // - ""     (empty string, but only if *not* string typed)
             let is_string_typed = matches!(
                 ref_type,
@@ -3337,7 +3337,9 @@ fn create_values(
                     | DataType::LargeBinary
             );
             if row_value.is_null()
-                || row_value.is_string() && (row_value.as_str().unwrap()).to_lowercase() == "null"
+                || row_value.is_string()
+                    && (row_value.as_str().unwrap()).to_lowercase() == "null"
+                    && !is_string_typed
                 || row_value.is_string()
                     && row_value.as_str().unwrap().is_empty()
                     && !is_string_typed
@@ -5069,6 +5071,36 @@ mod tests {
             error.to_string(),
             "found record with 3 fields, but the previous record has 2 fields"
         );
+    }
+
+    #[test]
+    fn test_create_values_keeps_null_text_in_string_columns() {
+        let type_ops = DefaultTypeOps::new(AdapterType::Snowflake);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("c", DataType::Utf8, true),
+            Field::new("n", DataType::Int64, true),
+        ]));
+        let dict_rows: Vec<BTreeMap<String, YmlValue>> =
+            dbt_yaml::from_str(r#"- {c: "Null", n: "Null"}"#).unwrap();
+        let csv_rows = parse_csv_rows(b"c,n\nNull,Null\n").unwrap();
+
+        for rows in [dict_rows, csv_rows] {
+            let sql = create_values(
+                &schema,
+                &rows,
+                AdapterType::Snowflake,
+                &type_ops,
+                None,
+                "upstream",
+                false,
+            )
+            .unwrap();
+
+            // A string column can hold the text, so it stays a string literal.
+            assert_contains!(sql, r#"TRY_CAST('Null' AS text) AS "c""#);
+            // An integer column cannot, so the text is still read as SQL NULL there.
+            assert_contains!(sql, r#"TRY_CAST(NULL AS integer) AS "n""#);
+        }
     }
 
     /// Binds `value` as the `run_started_at` override and renders `template`,
