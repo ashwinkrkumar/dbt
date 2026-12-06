@@ -8,7 +8,11 @@ use dbt_common::serde_utils::convert_yml_to_scc_map;
 use dbt_common::{FsResult, collections::SccHashMap};
 use dbt_schemas::schemas::InternalDbtNode;
 use dbt_schemas::{
-    schemas::{InternalDbtNodeAttributes, common::DbtMaterialization, telemetry::NodeType},
+    schemas::{
+        DbtModel, InternalDbtNodeAttributes,
+        common::{DbtIncrementalStrategy, DbtMaterialization},
+        telemetry::NodeType,
+    },
     state::{DbtRuntimeConfig, NodeResolverTracker, ResolverState},
 };
 use minijinja::constants::{CURRENT_EXECUTION_PHASE, CURRENT_PATH, CURRENT_SPAN, DIALECT};
@@ -345,14 +349,16 @@ where
             MinijinjaValue::from(jinja_path.to_string_lossy().into_owned()),
         );
     }
-    // Unit tests have no batch window. Models still need the placeholder for
-    // their pre-batch render; microbatch execution installs the real window.
+    // Only a microbatch model has a batch window. It needs the placeholder for
+    // its pre-batch render; microbatch execution installs the real window.
+    // On every other node `model.batch` is none, so a `{% if model.batch %}`
+    // guard skips its block, as it does in dbt-core.
     model_map.insert(
         MinijinjaValue::from("batch"),
-        if model.resource_type() == NodeType::UnitTest {
-            MinijinjaValue::from(())
-        } else {
+        if is_microbatch_model(model.as_ref()) {
             MinijinjaValue::from_object(init_batch_context())
+        } else {
+            MinijinjaValue::from(())
         },
     );
 
@@ -438,6 +444,22 @@ where
     Ok((ctx, config_map))
 }
 
+/// Whether the node runs in batches: an incremental model with the microbatch
+/// strategy. The same test as `try_get_microbatch_model` in `dbt-tasks-sa`,
+/// which decides whether batches run.
+fn is_microbatch_model<T>(node: &T) -> bool
+where
+    T: InternalDbtNodeAttributes + ?Sized,
+{
+    node.as_any()
+        .downcast_ref::<DbtModel>()
+        .is_some_and(|model| {
+            model.base().materialized == DbtMaterialization::Incremental
+                && model.__model_attr__.incremental_strategy
+                    == Some(DbtIncrementalStrategy::Microbatch)
+        })
+}
+
 fn init_batch_context() -> BTreeMap<String, MinijinjaValue> {
     // TODO: batch map should have valid event_time_start and event_time_end
     // for now, we are just using now
@@ -469,8 +491,9 @@ mod tests {
     use dbt_schemas::schemas::Nodes;
     use dbt_schemas::schemas::common::ResolvedQuoting;
     use dbt_schemas::schemas::nodes::{
-        CommonAttributes, DbtModel, DbtSnapshot, NodeBaseAttributes,
+        CommonAttributes, DbtSnapshot, DbtUnitTest, NodeBaseAttributes,
     };
+    use dbt_schemas::schemas::ref_and_source::DbtRef;
     use dbt_schemas::state::ModelStatus;
     use dbt_schemas_core::filter::RunFilter;
 
@@ -757,5 +780,87 @@ mod tests {
             render_ref_to_up(up, None, lakecompute_caller),
             "__dbt__cte__MyEph"
         );
+    }
+
+    /// Renders a `model.batch` guard, as the docs recommend writing it, for
+    /// `node` in a project whose only model is `model`.
+    fn render_batch_guard(node: impl InternalDbtNodeAttributes, model: &DbtModel) -> String {
+        let mut node_resolver = NodeResolver::default();
+        node_resolver
+            .insert_ref(model, ModelStatus::Enabled, false)
+            .expect("insert model ref");
+        let (ctx, _) = build_compile_node_context_inner(
+            Arc::new(node),
+            ADAPTER_TYPE,
+            &MinijinjaValue::from(BTreeMap::<String, MinijinjaValue>::new()),
+            "my_new_project",
+            Arc::new(node_resolver),
+            Arc::new(DbtRuntimeConfig::default()),
+            DependencyValidationConfig::new_unvalidated(),
+        )
+        .expect("build compile context");
+        minijinja::Environment::new()
+            .render_str(
+                "{% if model.batch %}batch{% else %}no batch{% endif %}",
+                ctx,
+                &[],
+            )
+            .expect("render batch guard")
+    }
+
+    fn model_with(
+        materialized: DbtMaterialization,
+        strategy: Option<DbtIncrementalStrategy>,
+    ) -> DbtModel {
+        let mut model = model_on(ADAPTER_TYPE, "events");
+        model.__base_attr__.materialized = materialized;
+        model.__model_attr__.incremental_strategy = strategy;
+        model
+    }
+
+    // Only a microbatch model has a batch. On any other model `model.batch`
+    // is none, so the guard skips its block (dbt-labs/dbt#17044).
+    #[test]
+    fn model_batch_is_none_unless_the_model_is_microbatch() {
+        use DbtIncrementalStrategy::{Merge, Microbatch};
+        use DbtMaterialization::{Incremental, Table};
+
+        let render = |model: DbtModel| render_batch_guard(model.clone(), &model);
+
+        assert_eq!(render(model_with(Table, None)), "no batch");
+        assert_eq!(render(model_with(Incremental, Some(Merge))), "no batch");
+        // The strategy only counts on an incremental model.
+        assert_eq!(render(model_with(Table, Some(Microbatch))), "no batch");
+        assert_eq!(render(model_with(Incremental, Some(Microbatch))), "batch");
+    }
+
+    // A node that is not a model has no batch, even a unit test of a
+    // microbatch model (dbt-labs/dbt#16461).
+    #[test]
+    fn nodes_that_are_not_models_have_no_batch() {
+        let microbatch = model_with(
+            DbtMaterialization::Incremental,
+            Some(DbtIncrementalStrategy::Microbatch),
+        );
+        let unit_test = DbtUnitTest {
+            __common_attr__: common("unit_test.my_new_project.events.checks_rows"),
+            __base_attr__: NodeBaseAttributes {
+                refs: vec![DbtRef {
+                    name: "events".to_string(),
+                    package: None,
+                    version: None,
+                    location: None,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(render_batch_guard(unit_test, &microbatch), "no batch");
+
+        let snapshot = DbtSnapshot {
+            __common_attr__: common("snapshot.my_new_project.events_snapshot"),
+            ..Default::default()
+        };
+        assert_eq!(render_batch_guard(snapshot, &microbatch), "no batch");
     }
 }

@@ -1,0 +1,7 @@
+kind: Fixes
+body: '`model.batch` is now none on every node except a microbatch model, so a `{% if model.batch %}` guard on any other model no longer filters out every row.'
+time: 2026-12-06T07:36:46.030648438-06:00
+custom:
+    author: ashwinkrkumar
+    issue: "17044"
+    project: dbt-core
